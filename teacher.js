@@ -1280,14 +1280,16 @@ function sheetCell(r, k) {
 
 /* 응답표 한 번 읽기 — 탭과 새 창이 같이 씁니다 */
 function sheetFetch(code, pick, lastOnly, byTime) {
+  /* 최근 것부터 2000줄을 받아 뒤집습니다 — 오름차순으로 받으면 공간이 커졌을 때
+     오래된 쪽만 남고 새 응답이 영영 안 보입니다 */
   var q = sb.from("submissions")
     .select("id,app_id,app_title,student_name,student_id,created_at,payload")
     .eq("space_code", code).not("payload", "is", null)
-    .order("created_at").limit(2000);
+    .order("created_at", { ascending: false }).limit(2000);
   if (pick) q = q.eq("app_id", pick);
   return q.then(function (r) {
     if (r.error) throw new Error(r.error.message);
-    var subs = (r.data || []).filter(function (x) {
+    var subs = (r.data || []).slice().reverse().filter(function (x) {
       return x.payload && x.payload.kind === "answers" && x.payload.answers;
     });
     var rows = sheetRows(subs, lastOnly, byTime);
@@ -1396,9 +1398,13 @@ function downloadSheet(btn, data) {
 var SHEET_POLL = 8000;   /* 8초마다 새 응답이 들어왔는지 확인합니다 */
 
 function sheetWinOpen(apps) {
-  var w = ST.shWin;
-  if (w && !w.closed) { w.focus(); return; }
   var code = ST.space.code, stitle = ST.space.title || "과제 공간";
+  var w = ST.shWin;
+  if (w && !w.closed) {
+    if (ST.shCode === code) { w.focus(); return; }
+    try { w.close(); } catch (e) { }   /* 다른 공간이면 그대로 두면 멈춘 표가 됩니다 — 닫고 새로 엽니다 */
+    ST.shWin = null;
+  }
   w = window.open("", "mathtask-sheet-" + code, "width=1150,height=820");
   if (!w) { alert("팝업이 차단되었습니다. 이 사이트의 팝업을 허용해 주세요."); return; }
   ST.shWin = w; ST.shCode = code; ST.shSeen = null; ST.shCount = -1;
@@ -1452,11 +1458,13 @@ function sheetWinOpen(apps) {
   w.document.close();
 
   var g = function (id) { try { return w.document.getElementById(id); } catch (e) { return null; } };
-  g("wPick").addEventListener("change", function () { sheetWinLoad(true); });
-  g("wSort").addEventListener("change", function () { sheetWinLoad(true); });
-  g("wLast").addEventListener("change", function () { sheetWinLoad(true); });
-  g("wRef").addEventListener("click", function () { sheetWinLoad(true); });
-  g("wXl").addEventListener("click", function (e) { downloadSheet(e.target, ST.shData); });
+  var tie = function (id, ev, fn) { var e = g(id); if (e) e.addEventListener(ev, fn); };
+  if (!g("shBody")) { alert("새 창을 그리지 못했습니다. 팝업 차단이나 확장 프로그램을 확인해 주세요."); ST.shWin = null; return; }
+  tie("wPick", "change", function () { sheetWinLoad(true); });
+  tie("wSort", "change", function () { sheetWinLoad(true); });
+  tie("wLast", "change", function () { sheetWinLoad(true); });
+  tie("wRef", "click", function () { sheetWinLoad(true); });
+  tie("wXl", "click", function (e) { downloadSheet(e.target, ST.shData); });
 
   ST.shPoll = setInterval(function () {
     if (!ST.shWin || ST.shWin.closed) {
@@ -1490,7 +1498,12 @@ function sheetWinWatch(code) {
           if (typeof pl === "string") { try { pl = JSON.parse(pl); } catch (e) { pl = null; } }
           if (pl && pl.kind && pl.kind !== "answers") return;   /* 점수 같은 것은 넘깁니다 */
           var w = ST.shWin; if (!w || w.closed) return;
-          var pick; try { pick = w.document.getElementById("wPick").value; } catch (e) { return; }
+          var auto, pick;
+          try {
+            auto = w.document.getElementById("wAuto");
+            pick = w.document.getElementById("wPick").value;
+          } catch (e) { return; }
+          if (!auto || !auto.checked) return;   /* 자동 갱신을 꺼 두면 실시간도 표를 건드리지 않습니다 */
           if (pick && r.app_id && r.app_id !== pick) return;
           if (ST.shHit) clearTimeout(ST.shHit);   /* 여럿이 한꺼번에 보내면 한 번만 읽습니다 */
           ST.shHit = setTimeout(function () { ST.shHit = null; sheetWinLoad(false); }, 500);
@@ -1529,11 +1542,13 @@ function sheetWinLoad(force) {
   var lastOnly = g("wLast") ? g("wLast").checked : false;
   var byTime = g("wSort") ? g("wSort").value === "time" : false;
   if (force) ST.shSeen = null;   /* 조건이 바뀌면 깜빡임을 처음부터 다시 셉니다 */
+  var my = ST.shReq = (ST.shReq || 0) + 1;   /* 겹쳐 읽을 때 늦게 온 것이 덮지 않게 합니다 */
   /* 줄을 받기 '전'의 개수를 먼저 적어 둡니다 — 읽는 사이에 들어온 응답을 놓치지 않습니다 */
   sheetCount(ST.shCode, pick).catch(function () { return -1; }).then(function (c) {
     if (c >= 0) ST.shCount = c;
     return sheetFetch(ST.shCode, pick, lastOnly, byTime);
   }).then(function (d) {
+    if (my !== ST.shReq) return;
     if (!ST.shWin || ST.shWin.closed) return;
     var b = g("shBody"), when = g("shWhen"), badge = g("shNew");
     if (!b) return;
@@ -1555,6 +1570,7 @@ function sheetWinLoad(force) {
     }
     sheetWinMark();
   }).catch(function (err) {
+    if (my !== ST.shReq) return;
     var b = g("shBody");
     if (b) b.innerHTML = '<div class="empty">불러오지 못했습니다: ' + esc(err.message) + '</div>';
   });
